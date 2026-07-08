@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="theme-color" content="#F7F8FA" />
+<title>리듬 — PT 개인운동 체크</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+<script src="https://cdn.tailwindcss.com"></script>
+<script>
+tailwind.config = {
+  theme: {
+    extend: {
+      colors: {
+        ink: "#191F28", sub: "#6B7684", line: "#E5E8EB", bg: "#F7F8FA",
+        accent: "#1B4D3E", accentSoft: "#E8F3EF", kakao: "#FEE500",
+        danger: "#D6455D", dangerSoft: "#FCEEF1", warn: "#B98900", warnSoft: "#FFF6DE"
+      },
+      fontFamily: {
+        sans: ["Pretendard Variable", "Pretendard", "-apple-system", "system-ui", "sans-serif"]
+      }
+    }
+  }
+};
+</script>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<style>
+  html { -webkit-tap-highlight-color: transparent; }
+  body { background: #F7F8FA; color: #191F28; font-family: "Pretendard Variable", Pretendard, -apple-system, system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+/* ============================================================
+   ★★★ 여기 두 줄만 본인 Supabase 값으로 바꾸면 됩니다 ★★★
+   (Supabase → Settings → Data API 의 Project URL,
+    Settings → API Keys → Legacy API Keys 의 anon 키)
+   ============================================================ */
+const SUPABASE_URL = "https://xwrvzgoznyosqtwsmtdf.supabase.co";
+const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh3cnZ6Z296bnlvc3F0d3NtdGRmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODM0ODQ2NzAsImV4cCI6MjA5OTA2MDY3MH0.EQGXJtIGEkjkIeeVXPLTaOZP7vIxhL_3L1hz4sijyfA";
+/* ============================================================ */
+
+const { useState, useEffect, useCallback } = React;
+const configured = SUPABASE_URL.startsWith("https://");
+const sb = configured ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+
+/* ─────────── 유틸 ─────────── */
+
+const DAY_KEYS = ["mon","tue","wed","thu","fri","sat","sun"];
+const DAY_LABELS = { mon:"월", tue:"화", wed:"수", thu:"목", fri:"금", sat:"토", sun:"일" };
+const JS_DAY_TO_KEY = ["sun","mon","tue","wed","thu","fri","sat"];
+
+function formatDays(keys) {
+  return DAY_KEYS.filter(k => keys.includes(k)).map(k => DAY_LABELS[k]).join("·");
+}
+function toDateStr(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth()+1).padStart(2,"0");
+  const day = String(d.getDate()).padStart(2,"0");
+  return `${y}-${m}-${day}`;
+}
+function weekStart(today) {
+  const d = new Date(today);
+  const dow = d.getDay();
+  d.setDate(d.getDate() + (dow === 0 ? -6 : 1 - dow));
+  d.setHours(0,0,0,0);
+  return d;
+}
+async function hashPhone(raw) {
+  const normalized = raw.replace(/\D/g, "");
+  const data = new TextEncoder().encode(normalized);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2,"0")).join("");
+}
+function isValidPhone(raw) {
+  const digits = raw.replace(/\D/g, "");
+  return digits.length >= 10 && digits.length <= 11;
+}
+
+/* ─────────── 확인 필요 판정 (스펙 5-3) ─────────── */
+
+function displayStatus(check, todayStr) {
+  if (check.status === "confirmed") return "done";
+  if (check.status === "declined") return "declined";
+  if (check.date === todayStr && check.status === "sent") return "pending_today";
+  return "no_response";
+}
+
+function evaluateAttention(weekChecks, recentChecks, todayStr) {
+  const reasons = [];
+  const todayCheck = weekChecks.find(c => c.date === todayStr);
+  if (todayCheck && todayCheck.status === "sent") reasons.push("오늘 미응답");
+
+  const resolved = recentChecks.filter(c => !(c.date === todayStr && c.status === "sent"));
+  const lastTwo = resolved.slice(-2);
+  if (lastTwo.length === 2 && lastTwo.every(c => c.status !== "confirmed")) {
+    reasons.push("2회 연속 미이행/미응답");
+  }
+
+  const confirmedCount = weekChecks.filter(c => c.status === "confirmed").length;
+  if (weekChecks.length >= 2 && confirmedCount === 0) reasons.push("이번 주 완료 0회");
+
+  return { needsAttention: reasons.length > 0, reasons };
+}
+
+/* ─────────── 공용 컴포넌트 ─────────── */
+
+function BottomSheet({ title, onClose, children }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center">
+      <div className="absolute inset-0 bg-black/40" onClick={onClose} />
+      <div className="relative w-full max-w-md rounded-t-3xl bg-white px-5 pb-8 pt-5 shadow-xl">
+        <div className="mb-4 flex items-center justify-between">
+          <h2 className="text-base font-bold">{title}</h2>
+          <button onClick={onClose} aria-label="닫기" className="rounded-full p-2 text-sub active:bg-bg">✕</button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Toast({ message }) {
+  return (
+    <div role="status" className="fixed bottom-24 left-1/2 z-[60] -translate-x-1/2 whitespace-nowrap rounded-full bg-ink px-5 py-2.5 text-sm font-medium text-white shadow-lg">
+      {message}
+    </div>
+  );
+}
+
+function BottomNav({ route, go }) {
+  const tabs = [
+    { to: "members", label: "회원 관리", icon: "👥" },
+    { to: "attention", label: "확인 필요", icon: "📋" },
+  ];
+  return (
+    <nav className="fixed inset-x-0 bottom-0 z-40 mx-auto max-w-md border-t border-line bg-white" style={{paddingBottom:"env(safe-area-inset-bottom)"}}>
+      <div className="flex">
+        {tabs.map(t => (
+          <button key={t.to} onClick={() => go(t.to)}
+            className={"flex flex-1 flex-col items-center gap-0.5 py-2.5 text-xs font-semibold " + (route === t.to ? "text-accent" : "text-sub")}>
+            <span className="text-lg leading-none">{t.icon}</span>
+            {t.label}
+          </button>
+        ))}
+      </div>
+    </nav>
+  );
+}
+
+/* ─────────── 로그인/가입 ─────────── */
+
+function AuthPage() {
+  const [mode, setMode] = useState("login");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [trainerName, setTrainerName] = useState("");
+  const [centerName, setCenterName] = useState("");
+  const [bizNo, setBizNo] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const login = async () => {
+    setError(null); setBusy(true);
+    const { error } = await sb.auth.signInWithPassword({ email, password });
+    setBusy(false);
+    if (error) setError("이메일 또는 비밀번호를 확인해주세요");
+  };
+
+  const signup = async () => {
+    setError(null);
+    if (!trainerName.trim()) return setError("이름을 입력해주세요");
+    if (!centerName.trim()) return setError("센터 이름을 입력해주세요");
+    if (password.length < 6) return setError("비밀번호는 6자 이상이어야 해요");
+
+    setBusy(true);
+    const { data: auth, error: signUpError } = await sb.auth.signUp({ email, password });
+    if (signUpError || !auth.user) {
+      setBusy(false);
+      return setError(signUpError && signUpError.message.includes("already") ? "이미 가입된 이메일이에요" : "가입에 실패했어요. 잠시 후 다시 시도해주세요");
+    }
+    const { data: center, error: centerError } = await sb.from("centers")
+      .insert({ name: centerName.trim(), business_registration_no: bizNo.trim() || null })
+      .select("id").single();
+    if (centerError || !center) { setBusy(false); return setError("센터 등록에 실패했어요. Supabase에서 이메일 인증(Confirm email)이 꺼져있는지 확인해주세요"); }
+
+    const { error: trainerError } = await sb.from("trainers")
+      .insert({ id: auth.user.id, center_id: center.id, name: trainerName.trim() });
+    setBusy(false);
+    if (trainerError) return setError("트레이너 등록에 실패했어요. 다시 시도해주세요");
+  };
+
+  const input = "w-full rounded-xl border border-line bg-white px-4 py-3.5 outline-none focus:border-accent";
+
+  return (
+    <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 pb-16">
+      <div className="mb-10">
+        <div className="mb-2 inline-block rounded-xl bg-accent px-3 py-1.5 text-lg font-extrabold tracking-tight text-white">리듬</div>
+        <p className="text-sm leading-relaxed text-sub">세션 사이 개인운동 이행을 카카오로 확인하고,<br/>연락이 필요한 회원만 알려드려요.</p>
+      </div>
+      <div className="space-y-3">
+        {mode === "signup" && (
+          <React.Fragment>
+            <input value={trainerName} onChange={e=>setTrainerName(e.target.value)} placeholder="트레이너 이름" className={input} />
+            <input value={centerName} onChange={e=>setCenterName(e.target.value)} placeholder="센터 이름" className={input} />
+            <input value={bizNo} onChange={e=>setBizNo(e.target.value)} placeholder="사업자등록번호 (선택)" inputMode="numeric" className={input} />
+          </React.Fragment>
+        )}
+        <input value={email} onChange={e=>setEmail(e.target.value)} placeholder="이메일" type="email" className={input} />
+        <input value={password} onChange={e=>setPassword(e.target.value)} placeholder="비밀번호 (6자 이상)" type="password" className={input} />
+        {error && <p className="text-sm text-danger">{error}</p>}
+        <button onClick={mode === "login" ? login : signup} disabled={busy || !email || !password}
+          className="w-full rounded-xl bg-accent py-3.5 font-semibold text-white disabled:opacity-40">
+          {busy ? "처리 중…" : mode === "login" ? "로그인" : "가입하고 시작하기"}
+        </button>
+      </div>
+      <button onClick={() => { setMode(mode === "login" ? "signup" : "login"); setError(null); }}
+        className="mt-6 text-center text-sm text-sub underline underline-offset-2">
+        {mode === "login" ? "처음이신가요? 센터 등록하고 가입하기" : "이미 계정이 있어요 → 로그인"}
+      </button>
+    </div>
+  );
+}
+
+/* ─────────── 회원 관리 ─────────── */
+
+function MembersPage() {
+  const [members, setMembers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [addOpen, setAddOpen] = useState(false);
+  const [selected, setSelected] = useState(null);
+  const [toast, setToast] = useState(null);
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2200); };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const { data: auth } = await sb.auth.getUser();
+    if (!auth.user) return;
+    const { data } = await sb.from("members")
+      .select("id, name, channel_added, routines(target_days)")
+      .eq("trainer_id", auth.user.id)
+      .order("created_at", { ascending: false });
+    if (data) {
+      setMembers(data.map(m => ({
+        id: m.id, name: m.name, channel_added: m.channel_added,
+        target_days: Array.isArray(m.routines) ? (m.routines[0] ? m.routines[0].target_days : null) : (m.routines ? m.routines.target_days : null),
+      })));
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <div className="mx-auto min-h-screen max-w-md pb-28">
+      <header className="sticky top-0 z-10 flex items-center justify-between border-b border-line bg-white px-4 py-3">
+        <h1 className="text-lg font-bold">회원 관리</h1>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setAddOpen(true)} className="rounded-full bg-accent px-4 py-2 text-sm font-semibold text-white active:scale-95">+ 회원 추가</button>
+          <button onClick={() => sb.auth.signOut()} className="text-xs text-sub underline">로그아웃</button>
+        </div>
+      </header>
+
+      <main className="px-4 pt-4">
+        {loading ? (
+          <p className="pt-16 text-center text-sm text-sub">불러오는 중…</p>
+        ) : members.length === 0 ? (
+          <div className="pt-20 text-center">
+            <p className="text-sub">아직 등록된 회원이 없어요.</p>
+            <p className="mt-1 text-sm text-sub/70"><span className="font-semibold text-ink">회원 추가</span> 버튼으로 시작하세요.</p>
+          </div>
+        ) : (
+          <ul className="space-y-2">
+            {members.map(m => (
+              <li key={m.id}>
+                <button onClick={() => setSelected(m)}
+                  className="flex w-full items-center justify-between rounded-2xl border border-line bg-white px-4 py-4 text-left active:bg-bg">
+                  <span className="font-semibold">{m.name}</span>
+                  {m.target_days && m.target_days.length > 0 ? (
+                    <span className="rounded-full bg-accentSoft px-3 py-1 text-sm font-medium text-accent">{formatDays(m.target_days)}</span>
+                  ) : (
+                    <span className="rounded-full bg-bg px-3 py-1 text-sm text-sub">요일 미설정</span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </main>
+
+      {addOpen && <AddMemberSheet onClose={() => setAddOpen(false)} onAdded={() => { setAddOpen(false); showToast("회원을 추가했어요"); load(); }} />}
+      {selected && <DaySettingSheet member={selected} onClose={() => setSelected(null)} onSaved={() => { setSelected(null); showToast("체크 요일을 저장했어요"); load(); }} />}
+      {toast && <Toast message={toast} />}
+    </div>
+  );
+}
+
+function AddMemberSheet({ onClose, onAdded }) {
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const submit = async () => {
+    setError(null);
+    if (!name.trim()) return setError("이름을 입력해주세요");
+    if (!isValidPhone(phone)) return setError("전화번호를 확인해주세요 (10~11자리)");
+    setSaving(true);
+    const { data: auth } = await sb.auth.getUser();
+    if (!auth.user) { setSaving(false); return setError("로그인이 만료됐어요. 새로고침 후 다시 로그인해주세요"); }
+    const { data: trainer } = await sb.from("trainers").select("center_id").eq("id", auth.user.id).single();
+    if (!trainer) { setSaving(false); return setError("트레이너 정보를 찾을 수 없어요"); }
+    const phone_hashed = await hashPhone(phone);
+    const { error: insertError } = await sb.from("members").insert({
+      name: name.trim(), phone_hashed, trainer_id: auth.user.id, center_id: trainer.center_id, channel_added: false,
+    });
+    setSaving(false);
+    if (insertError) return setError("저장에 실패했어요. 잠시 후 다시 시도해주세요");
+    onAdded();
+  };
+
+  return (
+    <BottomSheet title="회원 추가" onClose={onClose}>
+      <div className="space-y-4">
+        <div>
+          <label className="mb-1 block text-sm font-medium text-sub">이름</label>
+          <input value={name} onChange={e=>setName(e.target.value)} placeholder="회원 이름" autoFocus
+            className="w-full rounded-xl border border-line px-4 py-3 outline-none focus:border-accent" />
+        </div>
+        <div>
+          <label className="mb-1 block text-sm font-medium text-sub">전화번호</label>
+          <input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="010-0000-0000" inputMode="tel"
+            className="w-full rounded-xl border border-line px-4 py-3 outline-none focus:border-accent" />
+          <p className="mt-1 text-xs text-sub/70">번호는 암호화(해시)되어 저장되고, 원본은 보관하지 않아요.</p>
+        </div>
+        {error && <p className="text-sm text-danger">{error}</p>}
+        <button onClick={submit} disabled={saving}
+          className="w-full rounded-xl bg-accent py-3.5 font-semibold text-white disabled:opacity-50">
+          {saving ? "저장 중…" : "저장"}
+        </button>
+      </div>
+    </BottomSheet>
+  );
+}
+
+function DaySettingSheet({ member, onClose, onSaved }) {
+  const [days, setDays] = useState(new Set(member.target_days || []));
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const toggle = (key) => {
+    setDays(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+  };
+
+  const save = async () => {
+    setError(null); setSaving(true);
+    const { data: auth } = await sb.auth.getUser();
+    if (!auth.user) { setSaving(false); return setError("로그인이 만료됐어요"); }
+    const { error: upsertError } = await sb.from("routines").upsert({
+      member_id: member.id,
+      target_days: DAY_KEYS.filter(k => days.has(k)),
+      set_by_trainer_id: auth.user.id,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: "member_id" });
+    setSaving(false);
+    if (upsertError) return setError("저장에 실패했어요. 잠시 후 다시 시도해주세요");
+    onSaved();
+  };
+
+  return (
+    <BottomSheet title={member.name + " 회원 체크 요일"} onClose={onClose}>
+      <p className="mb-4 text-sm text-sub">개인운동을 확인할 요일을 선택하세요. 선택한 요일에 이행 여부를 물어봐요.</p>
+      <div className="mb-6 flex justify-between">
+        {DAY_KEYS.map(key => {
+          const active = days.has(key);
+          return (
+            <button key={key} onClick={() => toggle(key)}
+              className={"h-11 w-11 rounded-full text-sm font-semibold " + (active ? "bg-accent text-white" : "bg-bg text-sub active:bg-line")}>
+              {DAY_LABELS[key]}
+            </button>
+          );
+        })}
+      </div>
+      {error && <p className="mb-3 text-sm text-danger">{error}</p>}
+      <button onClick={save} disabled={saving}
+        className="w-full rounded-xl bg-accent py-3.5 font-semibold text-white disabled:opacity-50">
+        {saving ? "저장 중…" : days.size === 0 ? "요일 없이 저장" : days.size + "개 요일 저장"}
+      </button>
+    </BottomSheet>
+  );
+}
+
+/* ─────────── 확인 필요 리스트 ─────────── */
+
+const STATUS_META = {
+  done: { label: "완료", cls: "text-accent", icon: "●" },
+  declined: { label: "미이행", cls: "text-danger", icon: "✕" },
+  no_response: { label: "미응답", cls: "text-warn", icon: "—" },
+  pending_today: { label: "대기", cls: "text-sub", icon: "◌" },
+};
+
+function AttentionPage() {
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [contactTarget, setContactTarget] = useState(null);
+  const [toast, setToast] = useState(null);
+
+  const today = new Date();
+  const todayStr = toDateStr(today);
+  const todayKey = JS_DAY_TO_KEY[today.getDay()];
+  const weekStartStr = toDateStr(weekStart(today));
+
+  const showToast = (msg) => { setToast(msg); setTimeout(() => setToast(null), 2600); };
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const { data: auth } = await sb.auth.getUser();
+    if (!auth.user) return;
+
+    const { data: members } = await sb.from("members")
+      .select("id, name, routines(target_days)")
+      .eq("trainer_id", auth.user.id);
+
+    if (!members || members.length === 0) { setRows([]); setLoading(false); return; }
+
+    const memberIds = members.map(m => m.id);
+    const threeWeeksAgo = new Date(today);
+    threeWeeksAgo.setDate(threeWeeksAgo.getDate() - 21);
+
+    const { data: checks } = await sb.from("homework_checks")
+      .select("member_id, date, status, token")
+      .in("member_id", memberIds)
+      .gte("date", toDateStr(threeWeeksAgo))
+      .order("date", { ascending: true });
+
+    const startOfToday = new Date(today);
+    startOfToday.setHours(0,0,0,0);
+    const { data: touches } = await sb.from("touch_message_logs")
+      .select("member_id")
+      .in("member_id", memberIds)
+      .gte("marked_contacted_at", startOfToday.toISOString());
+    const contactedSet = new Set((touches || []).map(t => t.member_id));
+
+    const result = members.map(m => {
+      const targetDays = Array.isArray(m.routines) ? (m.routines[0] ? m.routines[0].target_days : []) : (m.routines ? m.routines.target_days : []);
+      const mine = (checks || []).filter(c => c.member_id === m.id);
+      const weekChecks = mine.filter(c => c.date >= weekStartStr);
+      const todayCheck = mine.find(c => c.date === todayStr) || null;
+      const { needsAttention, reasons } = evaluateAttention(weekChecks, mine, todayStr);
+      return {
+        id: m.id, name: m.name, target_days: targetDays || [],
+        weekChecks, needsAttention, reasons,
+        todayIsTarget: (targetDays || []).includes(todayKey),
+        todayCheck, contactedToday: contactedSet.has(m.id),
+      };
+    });
+
+    result.sort((a,b) => a.needsAttention === b.needsAttention ? a.name.localeCompare(b.name, "ko") : (a.needsAttention ? -1 : 1));
+    setRows(result);
+    setLoading(false);
+  }, [todayStr, weekStartStr, todayKey]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const createAndCopyLink = async (m) => {
+    let token = m.todayCheck ? m.todayCheck.token : null;
+    if (!token) {
+      const { data, error } = await sb.from("homework_checks")
+        .insert({ member_id: m.id, date: todayStr, status: "sent" })
+        .select("token").single();
+      if (error || !data) return showToast("링크 생성에 실패했어요");
+      token = data.token;
+    }
+    const url = location.origin + location.pathname + "#/check/" + token;
+    const message = m.name + "님, 오늘 개인운동 다녀오셨나요? 아래 링크에서 버튼 하나만 눌러주세요 🙂\n" + url;
+    try {
+      await navigator.clipboard.writeText(message);
+      showToast("메시지가 복사됐어요. 카톡에 붙여넣으세요");
+    } catch (e) {
+      prompt("아래 메시지를 복사하세요", message);
+    }
+    load();
+  };
+
+  const needsCount = rows.filter(r => r.needsAttention).length;
+  const todayTargets = rows.filter(r => r.todayIsTarget);
+
+  return (
+    <div className="mx-auto min-h-screen max-w-md pb-28">
+      <header className="sticky top-0 z-10 border-b border-line bg-white px-4 py-3">
+        <h1 className="text-lg font-bold">확인 필요</h1>
+        <p className="mt-0.5 text-xs text-sub">
+          {today.getMonth()+1}월 {today.getDate()}일 ({DAY_LABELS[todayKey]}) · 확인 필요 <span className="font-bold text-danger">{needsCount}명</span>
+        </p>
+      </header>
+
+      <main className="space-y-6 px-4 pt-4">
+        {loading ? (
+          <p className="pt-16 text-center text-sm text-sub">불러오는 중…</p>
+        ) : rows.length === 0 ? (
+          <p className="pt-20 text-center text-sub">회원 관리 탭에서 회원을 먼저 추가해주세요.</p>
+        ) : (
+          <React.Fragment>
+            {todayTargets.length > 0 && (
+              <section>
+                <h2 className="mb-2 text-sm font-bold text-sub">오늘({DAY_LABELS[todayKey]}) 체크 보낼 회원</h2>
+                <ul className="space-y-2">
+                  {todayTargets.map(m => (
+                    <li key={m.id} className="flex items-center justify-between rounded-2xl border border-line bg-white px-4 py-3">
+                      <div>
+                        <span className="font-semibold">{m.name}</span>
+                        {m.todayCheck && (
+                          <span className="ml-2 text-xs text-sub">
+                            {m.todayCheck.status === "sent" ? "발송함 · 응답 대기"
+                              : m.todayCheck.status === "confirmed" ? "응답: 다녀왔어요 ✓" : "응답: 아직이요"}
+                          </span>
+                        )}
+                      </div>
+                      <button onClick={() => createAndCopyLink(m)}
+                        className="rounded-full bg-kakao px-3.5 py-2 text-xs font-bold text-ink active:scale-95">
+                        {m.todayCheck ? "링크 다시 복사" : "체크 링크 복사"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs leading-relaxed text-sub/80">
+                  복사된 메시지를 카카오톡(리듬 채널 또는 개인톡)에 붙여넣어 보내세요. 알림톡 자동 발송은 정책 승인 후 추가됩니다.
+                </p>
+              </section>
+            )}
+
+            <section>
+              <h2 className="mb-2 text-sm font-bold text-sub">이번 주 이행 현황</h2>
+              <ul className="space-y-2">
+                {rows.map(m => (
+                  <li key={m.id} className={"rounded-2xl border bg-white px-4 py-3.5 " + (m.needsAttention ? "border-danger/40" : "border-line")}>
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold">{m.name}</span>
+                        {m.needsAttention && <span className="rounded-full bg-dangerSoft px-2 py-0.5 text-[11px] font-bold text-danger">확인 필요</span>}
+                        {m.contactedToday && <span className="rounded-full bg-accentSoft px-2 py-0.5 text-[11px] font-bold text-accent">오늘 연락함 ✓</span>}
+                      </div>
+                      {m.needsAttention && !m.contactedToday && (
+                        <button onClick={() => setContactTarget(m)}
+                          className="rounded-full bg-ink px-3.5 py-1.5 text-xs font-semibold text-white active:scale-95">연락하기</button>
+                      )}
+                    </div>
+                    <div className="mt-2 flex items-center gap-3">
+                      {m.weekChecks.length === 0 ? (
+                        <span className="text-xs text-sub/60">이번 주 체크 기록 없음</span>
+                      ) : (
+                        m.weekChecks.map(c => {
+                          const meta = STATUS_META[displayStatus(c, todayStr)];
+                          const dayKey = JS_DAY_TO_KEY[new Date(c.date + "T00:00:00").getDay()];
+                          return (
+                            <span key={c.date} className="flex flex-col items-center gap-0.5">
+                              <span className={"text-sm font-bold " + meta.cls}>{meta.icon}</span>
+                              <span className="text-[10px] text-sub">{DAY_LABELS[dayKey]}</span>
+                            </span>
+                          );
+                        })
+                      )}
+                    </div>
+                    {m.reasons.length > 0 && <p className="mt-1.5 text-xs text-danger/80">{m.reasons.join(" · ")}</p>}
+                  </li>
+                ))}
+              </ul>
+              <div className="mt-3 flex gap-4 text-[11px] text-sub">
+                <span><span className="font-bold text-accent">●</span> 완료</span>
+                <span><span className="font-bold text-danger">✕</span> 미이행</span>
+                <span><span className="font-bold text-warn">—</span> 미응답</span>
+                <span><span className="font-bold text-sub">◌</span> 응답 대기</span>
+              </div>
+            </section>
+          </React.Fragment>
+        )}
+      </main>
+
+      {contactTarget && (
+        <ContactSheet member={contactTarget} onClose={() => setContactTarget(null)}
+          onLogged={() => { setContactTarget(null); showToast("연락 기록을 남겼어요"); load(); }} />
+      )}
+      {toast && <Toast message={toast} />}
+    </div>
+  );
+}
+
+function ContactSheet({ member, onClose, onLogged }) {
+  const [note, setNote] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const logContact = async () => {
+    setSaving(true);
+    const { data: auth } = await sb.auth.getUser();
+    if (!auth.user) return;
+    await sb.from("touch_message_logs").insert({
+      member_id: member.id, trainer_id: auth.user.id, note: note.trim() || null,
+    });
+    setSaving(false);
+    onLogged();
+  };
+
+  return (
+    <BottomSheet title={member.name + " 회원에게 연락"} onClose={onClose}>
+      <p className="mb-1 text-sm leading-relaxed text-sub">
+        리듬이 대신 보내지 않아요. <span className="font-semibold text-ink">트레이너님 개인 카톡</span>으로 평소처럼 대화하신 뒤, 아래 버튼으로 기록만 남겨주세요.
+      </p>
+      {member.reasons.length > 0 && <p className="mb-4 text-xs text-danger/80">사유: {member.reasons.join(" · ")}</p>}
+      <button onClick={() => { location.href = "kakaotalk://launch"; }}
+        className="mb-3 w-full rounded-xl bg-kakao py-3.5 font-bold text-ink">카카오톡 열기</button>
+      <input value={note} onChange={e=>setNote(e.target.value)}
+        placeholder="메모 (선택) — 예: 이번 주 바쁘시대서 다음 주 재확인"
+        className="mb-3 w-full rounded-xl border border-line px-4 py-3 text-sm outline-none focus:border-accent" />
+      <button onClick={logContact} disabled={saving}
+        className="w-full rounded-xl bg-accent py-3.5 font-semibold text-white disabled:opacity-50">
+        {saving ? "기록 중…" : "연락함으로 기록"}
+      </button>
+    </BottomSheet>
+  );
+}
+
+/* ─────────── 회원 응답 페이지 (공개) ─────────── */
+
+function CheckResponsePage({ token }) {
+  const [phase, setPhase] = useState("loading");
+  const [memberName, setMemberName] = useState("");
+  const [answer, setAnswer] = useState(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      if (!token) return setPhase("invalid");
+      const { data, error } = await sb.rpc("get_check_by_token", { p_token: token });
+      const row = Array.isArray(data) ? data[0] : data;
+      if (error || !row) return setPhase("invalid");
+      setMemberName(row.member_name);
+      if (row.status === "confirmed" || row.status === "declined") {
+        setAnswer(row.status); setPhase("answered");
+      } else {
+        setPhase("ready");
+      }
+    })();
+  }, [token]);
+
+  const respond = async (response) => {
+    if (!token || busy) return;
+    setBusy(true);
+    const { data, error } = await sb.rpc("respond_to_check", { p_token: token, p_response: response });
+    setBusy(false);
+    if (error || data === false) return;
+    setAnswer(response); setPhase("answered");
+  };
+
+  return (
+    <div className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center px-6 text-center">
+      <div className="mb-6 inline-block rounded-xl bg-accent px-3 py-1.5 font-extrabold text-white">리듬</div>
+      {phase === "loading" && <p className="text-sm text-sub">확인 중…</p>}
+      {phase === "invalid" && <p className="text-sub">유효하지 않은 링크예요.<br/>트레이너 선생님께 다시 요청해주세요.</p>}
+      {phase === "ready" && (
+        <React.Fragment>
+          <h1 className="mb-2 text-xl font-bold leading-snug">{memberName}님,<br/>오늘 개인운동 다녀오셨나요?</h1>
+          <p className="mb-8 text-sm text-sub">버튼 하나만 눌러주시면 끝이에요.</p>
+          <div className="w-full space-y-3">
+            <button onClick={() => respond("confirmed")} disabled={busy}
+              className="w-full rounded-2xl bg-accent py-4 text-lg font-bold text-white disabled:opacity-50">다녀왔어요 💪</button>
+            <button onClick={() => respond("declined")} disabled={busy}
+              className="w-full rounded-2xl border-2 border-line bg-white py-4 text-lg font-bold text-sub disabled:opacity-50">아직이요</button>
+          </div>
+        </React.Fragment>
+      )}
+      {phase === "answered" && (
+        <React.Fragment>
+          <div className="mb-3 text-4xl">{answer === "confirmed" ? "🎉" : "🙂"}</div>
+          <h1 className="mb-2 text-xl font-bold">{answer === "confirmed" ? "멋져요! 기록했어요." : "괜찮아요, 기록했어요."}</h1>
+          <p className="text-sm leading-relaxed text-sub">
+            {answer === "confirmed" ? "오늘의 리듬을 지키셨네요. 선생님께 전달할게요." : "다음에 다녀오시면 돼요. 선생님이 확인하실 거예요."}
+          </p>
+        </React.Fragment>
+      )}
+    </div>
+  );
+}
+
+/* ─────────── 설정 안내 (키 미입력 시) ─────────── */
+
+function SetupNotice() {
+  return (
+    <div className="mx-auto flex min-h-screen max-w-md flex-col justify-center px-6 text-center">
+      <div className="mb-4 inline-block self-center rounded-xl bg-accent px-3 py-1.5 font-extrabold text-white">리듬</div>
+      <h1 className="mb-2 font-bold">Supabase 연결이 필요해요</h1>
+      <p className="text-sm leading-relaxed text-sub">
+        index.html 파일 위쪽의<br/>
+        <code className="rounded bg-bg px-1">SUPABASE_URL</code> 과 <code className="rounded bg-bg px-1">SUPABASE_ANON_KEY</code><br/>
+        두 줄에 본인 값을 넣어주세요.
+      </p>
+    </div>
+  );
+}
+
+/* ─────────── 라우팅 (해시 기반 — vercel.json 불필요) ─────────── */
+
+function App() {
+  const [session, setSession] = useState(null);
+  const [ready, setReady] = useState(false);
+  const [hash, setHash] = useState(location.hash);
+
+  useEffect(() => {
+    const onHash = () => setHash(location.hash);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    if (!configured) return;
+    sb.auth.getSession().then(({ data }) => { setSession(data.session); setReady(true); });
+    const { data: sub } = sb.auth.onAuthStateChange((_e, s) => setSession(s));
+    return () => sub.subscription.unsubscribe();
+  }, []);
+
+  if (!configured) return <SetupNotice />;
+
+  // 회원 응답 페이지: #/check/토큰
+  const checkMatch = hash.match(/^#\/check\/([0-9a-fA-F-]+)/);
+  if (checkMatch) return <CheckResponsePage token={checkMatch[1]} />;
+
+  if (!ready) return <div className="pt-32 text-center text-sm text-sub">불러오는 중…</div>;
+  if (!session) return <AuthPage />;
+
+  const route = hash === "#/attention" ? "attention" : "members";
+  const go = (r) => { location.hash = "#/" + r; };
+
+  return (
+    <React.Fragment>
+      {route === "members" ? <MembersPage /> : <AttentionPage />}
+      <BottomNav route={route} go={go} />
+    </React.Fragment>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
